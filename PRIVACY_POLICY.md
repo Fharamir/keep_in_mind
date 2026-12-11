@@ -54,3 +54,4 @@ If we update this Privacy Policy in future versions of Keep in Mind, changes wil
 ## 7. Contact
 If you have any questions or feedback regarding this Privacy Policy, please open an issue or reach out via the application repository:
 - Repository: [https://github.com/Fharamir/keep_in_mind](https://github.com/Fharamir/keep_in_mind)
+- Email: fharamir.app@gmail.com
