@@ -2,6 +2,7 @@ package dev.fharamir.keepinmind
 
 import android.Manifest
 import android.app.Activity
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -76,12 +77,19 @@ class MainActivity : FlutterActivity() {
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, shareChannelName)
             .setMethodCallHandler { call, result ->
-                if (call.method == "getInitialSharedPayload") {
-                    val payload = initialPayload
-                    initialPayload = null
-                    result.success(payload)
-                } else {
-                    result.notImplemented()
+                when (call.method) {
+                    "getInitialSharedPayload" -> {
+                        val payload = initialPayload
+                        initialPayload = null
+                        result.success(payload)
+                    }
+                    "shareBackupFile" -> {
+                        val filePath = call.argument<String>("filePath")
+                        val subject = call.argument<String>("subject") ?: "Keep in Mind Backup"
+                        val chooserTitle = call.argument<String>("chooserTitle") ?: subject
+                        handleShareBackupFile(filePath, subject, chooserTitle, result)
+                    }
+                    else -> result.notImplemented()
                 }
             }
 
@@ -190,6 +198,48 @@ class MainActivity : FlutterActivity() {
                 "keep_in_mind_video_view",
                 LocalVideoViewFactory()
             )
+    }
+
+    private fun handleShareBackupFile(
+        filePath: String?,
+        subject: String,
+        chooserTitle: String,
+        result: MethodChannel.Result
+    ) {
+        if (filePath.isNullOrEmpty()) {
+            result.error("INVALID_PATH", "Backup file path is empty", null)
+            return
+        }
+        try {
+            val file = File(filePath)
+            if (!file.exists()) {
+                result.error("FILE_NOT_FOUND", "Backup file does not exist", null)
+                return
+            }
+            val uri = FileProvider.getUriForFile(
+                this,
+                "${packageName}.fileprovider",
+                file
+            )
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "application/zip"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, subject)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val chooser = Intent.createChooser(sendIntent, chooserTitle).apply {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    putExtra(
+                        Intent.EXTRA_EXCLUDE_COMPONENTS,
+                        arrayOf(ComponentName(this@MainActivity, ShareReceiverActivity::class.java))
+                    )
+                }
+            }
+            startActivity(chooser)
+            result.success(true)
+        } catch (e: Exception) {
+            result.error("SHARE_ERROR", e.message, null)
+        }
     }
 
     private fun handleAudioPlay(filePath: String?, result: MethodChannel.Result) {

@@ -117,7 +117,7 @@ class MemoryItem {
     return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
   }
 
-  Map<String, dynamic> toJson() {
+  Map<String, dynamic> toJson({bool includeBase64 = false}) {
     return {
       'id': id,
       'type': type.name,
@@ -129,12 +129,51 @@ class MemoryItem {
       'fileName': fileName,
       'mimeType': mimeType,
       'fileSizeBytes': fileSizeBytes,
-      'base64Data': base64Data,
+      if (includeBase64 && base64Data != null) 'base64Data': base64Data,
       'tags': tags,
       'isPinned': isPinned,
       'createdAt': createdAt.toIso8601String(),
       'source': source,
     };
+  }
+
+  Map<String, Object?> toDbRow() {
+    return {
+      'id': id,
+      'type': type.name,
+      'title': title,
+      'content': content,
+      'url': url,
+      'domain': domain,
+      'file_path': filePath,
+      'file_name': fileName,
+      'mime_type': mimeType,
+      'file_size_bytes': fileSizeBytes,
+      'is_pinned': isPinned ? 1 : 0,
+      'created_at': createdAt.toIso8601String(),
+      'source': source,
+    };
+  }
+
+  factory MemoryItem.fromDbRow(Map<String, Object?> row, List<String> tags) {
+    final createdStr = row['created_at'] as String?;
+    return MemoryItem(
+      id: (row['id'] as String?) ?? '',
+      type: MemoryItemType.fromString(row['type'] as String?),
+      title: (row['title'] as String?) ?? 'Senza titolo',
+      content: (row['content'] as String?) ?? '',
+      url: row['url'] as String?,
+      domain: row['domain'] as String?,
+      filePath: row['file_path'] as String?,
+      fileName: row['file_name'] as String?,
+      mimeType: row['mime_type'] as String?,
+      fileSizeBytes: (row['file_size_bytes'] as num?)?.toInt(),
+      tags: tags,
+      isPinned: ((row['is_pinned'] as num?)?.toInt() ?? 0) == 1,
+      createdAt: (createdStr != null ? DateTime.tryParse(createdStr) : null) ??
+          DateTime.now(),
+      source: (row['source'] as String?) ?? 'Share to Self',
+    );
   }
 
   factory MemoryItem.fromJson(Map<String, dynamic> json) {

@@ -3,6 +3,10 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 
 class LocalFileHelper {
+  static Future<String> getAttachmentsDirPath() async => '';
+
+  static Future<String> getBackupCacheDirPath() async => '';
+
   static Future<String?> persistFileLocally({
     String? sourcePath,
     Uint8List? bytes,
@@ -31,6 +35,8 @@ class LocalFileHelper {
     BoxFit fit = BoxFit.cover,
     double? width,
     double? height,
+    int? cacheWidth,
+    int? cacheHeight,
   }) {
     if (base64Data != null && base64Data.isNotEmpty) {
       try {

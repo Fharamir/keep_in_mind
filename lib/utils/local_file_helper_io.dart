@@ -5,6 +5,30 @@ import 'package:flutter/material.dart';
 import 'package:path_provider/path_provider.dart';
 
 class LocalFileHelper {
+  /// Returns the path of the persistent attachments directory.
+  static Future<String> getAttachmentsDirPath() async {
+    final docsDir = await getApplicationDocumentsDirectory();
+    final attachmentsDir = Directory(
+      '${docsDir.path}${Platform.pathSeparator}keep_in_mind_attachments',
+    );
+    if (!await attachmentsDir.exists()) {
+      await attachmentsDir.create(recursive: true);
+    }
+    return attachmentsDir.path;
+  }
+
+  /// Returns a dedicated temporary directory for generated backup archives.
+  static Future<String> getBackupCacheDirPath() async {
+    final cacheDir = await getTemporaryDirectory();
+    final backupDir = Directory(
+      '${cacheDir.path}${Platform.pathSeparator}backups',
+    );
+    if (!await backupDir.exists()) {
+      await backupDir.create(recursive: true);
+    }
+    return backupDir.path;
+  }
+
   /// Copies a file or byte array into the persistent attachments directory.
   static Future<String?> persistFileLocally({
     String? sourcePath,
@@ -12,17 +36,12 @@ class LocalFileHelper {
     required String fileName,
   }) async {
     try {
-      final docsDir = await getApplicationDocumentsDirectory();
-      final attachmentsDir =
-          Directory('${docsDir.path}${Platform.pathSeparator}keep_in_mind_attachments');
-      if (!await attachmentsDir.exists()) {
-        await attachmentsDir.create(recursive: true);
-      }
+      final attachmentsPath = await getAttachmentsDirPath();
 
       final sanitized = fileName.replaceAll(RegExp(r'[^\w\.\-]'), '_');
       final timestamp = DateTime.now().millisecondsSinceEpoch;
       final destPath =
-          '${attachmentsDir.path}${Platform.pathSeparator}${timestamp}_$sanitized';
+          '$attachmentsPath${Platform.pathSeparator}${timestamp}_$sanitized';
 
       if (sourcePath != null && sourcePath.isNotEmpty) {
         final srcFile = File(sourcePath);
@@ -129,20 +148,9 @@ class LocalFileHelper {
     BoxFit fit = BoxFit.cover,
     double? width,
     double? height,
+    int? cacheWidth,
+    int? cacheHeight,
   }) {
-    if (base64Data != null && base64Data.isNotEmpty) {
-      try {
-        final bytes = base64Decode(base64Data);
-        return Image.memory(
-          bytes,
-          fit: fit,
-          width: width,
-          height: height,
-          errorBuilder: (_, _, _) => _brokenImagePlaceholder(width, height),
-        );
-      } catch (_) {}
-    }
-
     if (filePath != null && filePath.isNotEmpty) {
       final file = File(filePath);
       if (file.existsSync()) {
@@ -151,9 +159,26 @@ class LocalFileHelper {
           fit: fit,
           width: width,
           height: height,
+          cacheWidth: cacheWidth,
+          cacheHeight: cacheHeight,
           errorBuilder: (_, _, _) => _brokenImagePlaceholder(width, height),
         );
       }
+    }
+
+    if (base64Data != null && base64Data.isNotEmpty) {
+      try {
+        final bytes = base64Decode(base64Data);
+        return Image.memory(
+          bytes,
+          fit: fit,
+          width: width,
+          height: height,
+          cacheWidth: cacheWidth,
+          cacheHeight: cacheHeight,
+          errorBuilder: (_, _, _) => _brokenImagePlaceholder(width, height),
+        );
+      } catch (_) {}
     }
 
     return _brokenImagePlaceholder(width, height);

@@ -201,6 +201,7 @@ class MemoryItemCard extends StatelessWidget {
               filePath: item.filePath,
               base64Data: item.base64Data,
               fit: BoxFit.cover,
+              cacheWidth: 720,
             ),
           ),
         ),

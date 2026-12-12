@@ -43,14 +43,30 @@ class WidgetSyncService {
     AppLocalizations? l10n,
   }) async {
     if (kIsWeb) return;
-
     final widgetItems = selectWidgetItems(allItems, config);
+    await syncWidgetPayload(
+      widgetItems: widgetItems,
+      totalCount: allItems.length,
+      config: config,
+      l10n: l10n,
+    );
+  }
+
+  /// Syncs pre-selected widget items and totalCount with native home screen widgets.
+  static Future<void> syncWidgetPayload({
+    required List<MemoryItem> widgetItems,
+    required int totalCount,
+    required WidgetConfig config,
+    AppLocalizations? l10n,
+  }) async {
+    if (kIsWeb) return;
+
     final countLabel = l10n != null
         ? l10n.widgetLatestCount(widgetItems.length, config.maxItems)
         : 'Ultimi ${widgetItems.length}/${config.maxItems}';
     final subtitleLabel = l10n != null
-        ? l10n.widgetLocalMemorySubtitle(allItems.length)
-        : 'Memoria locale · ${allItems.length} salvati';
+        ? l10n.widgetLocalMemorySubtitle(totalCount)
+        : 'Memoria locale · $totalCount salvati';
     final addBtnLabel = l10n?.widgetQuickAdd ?? '+ Salva';
     final viewAllBtnLabel = l10n?.widgetViewAll ?? 'Visualizza tutto →';
     final emptyLabel = l10n?.widgetEmptyMessage ??
@@ -61,7 +77,7 @@ class WidgetSyncService {
       'prioritizePinned': config.prioritizePinned,
       'filterType': config.filterType?.name,
       'showTags': config.showTags,
-      'totalCount': allItems.length,
+      'totalCount': totalCount,
       'updatedAt': DateTime.now().toIso8601String(),
       'countLabel': countLabel,
       'subtitleLabel': subtitleLabel,

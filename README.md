@@ -33,9 +33,9 @@
   - All content and attachments reside exclusively in internal application storage (`dev.fharamir.keepinmind`).
   - Strict path traversal protection, URI scheme sanitization, and sandboxed file access via Android `FileProvider`.
   - Zero analytics, zero trackers, zero network requests for telemetry.
-- 📦 **JSON Backup & Restore:**
-  - Export your entire library anytime to a portable JSON file (including base64 encoded attachments).
-  - Restore on any new device or installation seamlessly.
+- 📦 **Archive Backup & Restore:**
+  - Export your library and attachments anytime to a portable `.zip` archive (metadata JSON + binary attachments), shareable directly via the Android share sheet (excluding Keep in Mind itself).
+  - Restore seamlessly from `.zip` archives or legacy `.json` backups.
 - 🌍 **Multi-Language Support (7 Languages):**
   - English, Italiano, Español, Français, Deutsch, Português, 中文.
   - Automatically matches OS system locale with optional in-app manual override.
@@ -53,13 +53,14 @@ keep_in_mind/
 │   │       ├── AndroidManifest.xml          # Permissions, share target filters, widget receiver
 │   │       └── kotlin/dev/fharamir/keepinmind/
 │   │           ├── KeepInMindWidgetProvider.kt # AppWidgetProvider (RemoteCollectionItems & ListView)
-│   │           └── MainActivity.kt          # Headless share receiver, audio/video player, camera bridge
+│   │           ├── MainActivity.kt          # Audio/video player, camera bridge, backup share chooser
+│   │           └── ShareReceiverActivity.kt # Headless SQLite share receiver
 ├── assets/
 │   └── icons/                               # App icon and adaptive foreground assets
 ├── lib/
 │   ├── l10n/                                # Multi-language localizations (7 languages)
-│   ├── models/                              # MemoryItem domain model and JSON serializers
-│   ├── services/                            # StorageService, ShareIntentService, WidgetSyncService
+│   ├── models/                              # MemoryItem domain model and JSON/SQLite serializers
+│   ├── services/                            # StorageService, MemoryDatabase, BackupService, ShareIntentService, WidgetSyncService
 │   ├── ui/
 │   │   ├── screens/                         # HomeScreen, ItemDetailScreen, WidgetSettingsScreen
 │   │   └── widgets/                         # AddMemorySheet, HomeWidgetPreview, MemoryItemCard
@@ -138,7 +139,8 @@ The automated test suite verifies:
 - Widget item selection algorithm and pin prioritization.
 - Audio and file size constraint configurations.
 - Multi-language resolution, fallback, and dynamic runtime override.
-- Import JSON security hardening (rejection of `javascript:`, directory traversal sanitization, type coercion).
+- Import security hardening (rejection of `javascript:`, directory traversal / Zip-Slip sanitization, type coercion).
+- SQLite pagination and streaming `.zip` backup export/import with deduplication.
 
 ```bash
 flutter test

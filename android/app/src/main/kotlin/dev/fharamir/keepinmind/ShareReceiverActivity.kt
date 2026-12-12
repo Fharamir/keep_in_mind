@@ -1,9 +1,11 @@
 package dev.fharamir.keepinmind
 
 import android.app.Activity
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.database.sqlite.SQLiteDatabase
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -15,6 +17,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.time.Instant
 import java.util.UUID
+import java.util.zip.ZipInputStream
 
 class ShareReceiverActivity : Activity() {
 
@@ -62,6 +65,18 @@ class ShareReceiverActivity : Activity() {
         val payload = extractPayloadFromIntent(intent) ?: return
 
         val itemsList = payload["items"] as? List<*>
+        val isBackupBlocked = (payload["isBackupFile"] as? Boolean == true) ||
+            (itemsList?.any { (it as? Map<*, *>)?.get("isBackupFile") == true } == true)
+
+        if (isBackupBlocked) {
+            Toast.makeText(
+                applicationContext,
+                getLocalizedToastBackupRejected(lang),
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+
         val anyTooLarge = (payload["fileTooLarge"] as? Boolean == true) ||
             (itemsList?.any { (it as? Map<*, *>)?.get("fileTooLarge") == true } == true)
 
@@ -109,7 +124,7 @@ class ShareReceiverActivity : Activity() {
                 val prefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
                 val maxFileSizeMb = getMaxFileSizeMb(prefs)
                 val fileMeta = copyUriToLocalStorage(streamUri, mimeType, maxFileSizeMb)
-                if (fileMeta["fileTooLarge"] == true) {
+                if (fileMeta["isBackupFile"] == true || fileMeta["fileTooLarge"] == true) {
                     return fileMeta
                 }
                 return mapOf(
@@ -145,7 +160,7 @@ class ShareReceiverActivity : Activity() {
                 val items = mutableListOf<Map<String, Any?>>()
                 for (uri in uris) {
                     val fileMeta = copyUriToLocalStorage(uri, mimeType, maxFileSizeMb)
-                    if (fileMeta["fileTooLarge"] == true) {
+                    if (fileMeta["isBackupFile"] == true || fileMeta["fileTooLarge"] == true) {
                         for (f in createdFiles) {
                             try {
                                 if (f.exists()) f.delete()
@@ -218,6 +233,10 @@ class ShareReceiverActivity : Activity() {
                 }
             }
 
+            if (isKeepInMindBackupUri(uri, displayName, resolvedMime)) {
+                return mapOf("isBackupFile" to true)
+            }
+
             if (maxFileSizeMb > 0 && sizeBytes != null && sizeBytes!! > maxFileSizeMb * 1024L * 1024L) {
                 return mapOf("fileTooLarge" to true, "maxFileSizeMb" to maxFileSizeMb)
             }
@@ -270,19 +289,122 @@ class ShareReceiverActivity : Activity() {
         }
     }
 
+    private fun isKeepInMindBackupUri(
+        uri: Uri,
+        displayName: String,
+        mimeType: String?
+    ): Boolean {
+        val lowerName = displayName.lowercase()
+        val lowerMime = (mimeType ?: "").lowercase()
+        val authority = uri.authority ?: ""
+        val path = uri.path ?: ""
+
+        if (authority == "${packageName}.fileprovider" && path.contains("/backups/")) {
+            return true
+        }
+        if (lowerName.startsWith("keep_in_mind_backup_") &&
+            (lowerName.endsWith(".zip") || lowerName.endsWith(".json"))
+        ) {
+            return true
+        }
+
+        if (lowerName.endsWith(".zip") || lowerMime == "application/zip") {
+            try {
+                contentResolver.openInputStream(uri)?.use { rawIn ->
+                    ZipInputStream(rawIn).use { zis ->
+                        var entry = zis.nextEntry
+                        var checked = 0
+                        while (entry != null && checked < 10) {
+                            checked++
+                            if (entry.name == "backup.json") {
+                                val buf = ByteArray(512)
+                                val read = zis.read(buf)
+                                if (read > 0) {
+                                    val head = String(buf, 0, read, Charsets.UTF_8)
+                                    if (head.contains("\"Keep in Mind\"")) {
+                                        return true
+                                    }
+                                }
+                                break
+                            }
+                            entry = zis.nextEntry
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        } else if (lowerName.endsWith(".json") || lowerMime == "application/json") {
+            try {
+                contentResolver.openInputStream(uri)?.use { rawIn ->
+                    val buf = ByteArray(512)
+                    val read = rawIn.read(buf)
+                    if (read > 0) {
+                        val head = String(buf, 0, read, Charsets.UTF_8)
+                        if (head.contains("\"Keep in Mind\"") && head.contains("\"items\"")) {
+                            return true
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        return false
+    }
+
+    private fun openOrCreateMemoryDatabase(): SQLiteDatabase {
+        val dbFile = getDatabasePath("keep_in_mind.db")
+        dbFile.parentFile?.mkdirs()
+        val db = SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        db.execSQL("PRAGMA foreign_keys = ON")
+        try {
+            db.enableWriteAheadLogging()
+        } catch (_: Exception) {
+        }
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS memory_items (
+                id TEXT PRIMARY KEY,
+                type TEXT NOT NULL,
+                title TEXT NOT NULL,
+                content TEXT NOT NULL,
+                url TEXT,
+                domain TEXT,
+                file_path TEXT,
+                file_name TEXT,
+                mime_type TEXT,
+                file_size_bytes INTEGER,
+                is_pinned INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                source TEXT NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS idx_items_pinned_created ON memory_items (is_pinned DESC, created_at DESC)"
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_items_type ON memory_items (type)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_items_url ON memory_items (url)")
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS item_tags (
+                item_id TEXT NOT NULL,
+                tag TEXT NOT NULL,
+                PRIMARY KEY (item_id, tag),
+                FOREIGN KEY (item_id) REFERENCES memory_items(id) ON DELETE CASCADE
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_item_tags_tag ON item_tags (tag)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS custom_tags (tag TEXT PRIMARY KEY)")
+        return db
+    }
+
     private fun savePayloadDirectly(
         payload: Map<String, Any?>,
         prefs: SharedPreferences,
         lang: String
     ): Int {
-        val itemsJson = prefs.getString("flutter.kim_memory_items_v1", "[]") ?: "[]"
-        val existingArray = JSONArray(itemsJson)
-
-        val existingList = mutableListOf<JSONObject>()
-        for (i in 0 until existingArray.length()) {
-            existingList.add(existingArray.getJSONObject(i))
-        }
-
         val candidates = mutableListOf<JSONObject>()
         val itemsList = payload["items"]
         if (itemsList is List<*>) {
@@ -297,48 +419,103 @@ class ShareReceiverActivity : Activity() {
         }
 
         val nowMs = System.currentTimeMillis()
-        val acceptedNewItems = mutableListOf<JSONObject>()
+        val cutoffIso = Instant.ofEpochMilli(nowMs - DEDUP_WINDOW_MS).toString()
 
-        for (candidate in candidates) {
-            val isDuplicate = existingList.any { existing ->
-                isRecentDuplicate(existing, candidate, nowMs)
-            } || acceptedNewItems.any { accepted ->
-                isSamePayload(accepted, candidate)
+        val db = openOrCreateMemoryDatabase()
+        try {
+            val recentItems = mutableListOf<JSONObject>()
+            db.rawQuery(
+                "SELECT id, type, url, title, content, file_name, file_size_bytes, created_at FROM memory_items WHERE created_at >= ?",
+                arrayOf(cutoffIso)
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    val obj = JSONObject().apply {
+                        put("id", cursor.getString(0) ?: "")
+                        put("type", cursor.getString(1) ?: "text")
+                        put("url", cursor.getString(2) ?: "")
+                        put("title", cursor.getString(3) ?: "")
+                        put("content", cursor.getString(4) ?: "")
+                        put("fileName", cursor.getString(5) ?: "")
+                        if (!cursor.isNull(6)) put("fileSizeBytes", cursor.getLong(6))
+                        put("createdAt", cursor.getString(7) ?: "")
+                    }
+                    recentItems.add(obj)
+                }
             }
 
-            if (isDuplicate) {
-                deleteTempFileIfAny(candidate)
-            } else {
-                acceptedNewItems.add(candidate)
+            val acceptedNewItems = mutableListOf<JSONObject>()
+            for (candidate in candidates) {
+                val isDuplicate = recentItems.any { existing ->
+                    isRecentDuplicate(existing, candidate, nowMs)
+                } || acceptedNewItems.any { accepted ->
+                    isSamePayload(accepted, candidate)
+                }
+
+                if (isDuplicate) {
+                    deleteTempFileIfAny(candidate)
+                } else {
+                    acceptedNewItems.add(candidate)
+                }
             }
-        }
 
-        if (acceptedNewItems.isEmpty()) {
-            return 0
-        }
-
-        val allList = mutableListOf<JSONObject>()
-        allList.addAll(acceptedNewItems)
-        allList.addAll(existingList)
-
-        allList.sortWith { a, b ->
-            val pA = a.optBoolean("isPinned", false)
-            val pB = b.optBoolean("isPinned", false)
-            if (pA != pB) {
-                if (pA) -1 else 1
-            } else {
-                b.optString("createdAt", "").compareTo(a.optString("createdAt", ""))
+            if (acceptedNewItems.isEmpty()) {
+                return 0
             }
-        }
 
-        val combinedArray = JSONArray()
-        for (item in allList) {
-            combinedArray.put(item)
-        }
+            db.beginTransaction()
+            try {
+                for (item in acceptedNewItems) {
+                    val id = item.optString("id", UUID.randomUUID().toString())
+                    val cv = ContentValues().apply {
+                        put("id", id)
+                        put("type", item.optString("type", "text"))
+                        put("title", item.optString("title", ""))
+                        put("content", item.optString("content", ""))
+                        val u = item.optString("url", "")
+                        if (u.isNotEmpty()) put("url", u) else putNull("url")
+                        val d = item.optString("domain", "")
+                        if (d.isNotEmpty()) put("domain", d) else putNull("domain")
+                        val fp = item.optString("filePath", "")
+                        if (fp.isNotEmpty()) put("file_path", fp) else putNull("file_path")
+                        val fn = item.optString("fileName", "")
+                        if (fn.isNotEmpty()) put("file_name", fn) else putNull("file_name")
+                        val mt = item.optString("mimeType", "")
+                        if (mt.isNotEmpty()) put("mime_type", mt) else putNull("mime_type")
+                        if (item.has("fileSizeBytes")) {
+                            put("file_size_bytes", item.optLong("fileSizeBytes"))
+                        } else {
+                            putNull("file_size_bytes")
+                        }
+                        put("is_pinned", if (item.optBoolean("isPinned", false)) 1 else 0)
+                        put("created_at", item.optString("createdAt", Instant.now().toString()))
+                        put("source", item.optString("source", "Share to Self"))
+                    }
+                    db.insertWithOnConflict("memory_items", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
 
-        prefs.edit().putString("flutter.kim_memory_items_v1", combinedArray.toString()).commit()
-        syncWidgetNatively(prefs, combinedArray, lang)
-        return acceptedNewItems.size
+                    val tagsArr = item.optJSONArray("tags")
+                    if (tagsArr != null) {
+                        for (t in 0 until tagsArr.length()) {
+                            val tag = tagsArr.optString(t, "").trim().lowercase()
+                            if (tag.isNotEmpty()) {
+                                val tagCv = ContentValues().apply {
+                                    put("item_id", id)
+                                    put("tag", tag)
+                                }
+                                db.insertWithOnConflict("item_tags", null, tagCv, SQLiteDatabase.CONFLICT_IGNORE)
+                            }
+                        }
+                    }
+                }
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+
+            syncWidgetFromDb(db, prefs, lang)
+            return acceptedNewItems.size
+        } finally {
+            db.close()
+        }
     }
 
     private fun isRecentDuplicate(
@@ -403,9 +580,9 @@ class ShareReceiverActivity : Activity() {
         }
     }
 
-    private fun syncWidgetNatively(
+    private fun syncWidgetFromDb(
+        db: SQLiteDatabase,
         prefs: SharedPreferences,
-        allItems: JSONArray,
         lang: String
     ) {
         try {
@@ -444,80 +621,81 @@ class ShareReceiverActivity : Activity() {
                 ?: getLocalizedViewAllBtn(lang)
             val emptyLabel = oldObj?.optString("emptyLabel", null) ?: getLocalizedEmptyLabel(lang)
 
-            val candidates = mutableListOf<JSONObject>()
-            for (i in 0 until allItems.length()) {
-                val item = allItems.getJSONObject(i)
-                val type = item.optString("type", "text")
-                val tagsArr = item.optJSONArray("tags")
-                val tagsList = mutableListOf<String>()
-                if (tagsArr != null) {
-                    for (t in 0 until tagsArr.length()) {
-                        tagsList.add(tagsArr.optString(t).lowercase().trim())
-                    }
-                }
-                if (!filterTag.isNullOrBlank() && !tagsList.contains(filterTag)) continue
-                if (!filterType.isNullOrBlank() && type != filterType) continue
-                candidates.add(item)
+            var totalCount = 0
+            db.rawQuery("SELECT COUNT(*) FROM memory_items", null).use { c ->
+                if (c.moveToFirst()) totalCount = c.getInt(0)
             }
 
-            if (prioritizePinned) {
-                candidates.sortWith { a, b ->
-                    val pA = a.optBoolean("isPinned", false)
-                    val pB = b.optBoolean("isPinned", false)
-                    if (pA != pB) {
-                        if (pA) -1 else 1
-                    } else {
-                        b.optString("createdAt", "").compareTo(a.optString("createdAt", ""))
-                    }
-                }
-            } else {
-                candidates.sortWith { a, b ->
-                    b.optString("createdAt", "").compareTo(a.optString("createdAt", ""))
-                }
+            val whereClauses = mutableListOf<String>()
+            val whereArgs = mutableListOf<String>()
+            if (!filterTag.isNullOrBlank()) {
+                whereClauses.add("EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = m.id AND t.tag = ?)")
+                whereArgs.add(filterTag)
+            } else if (!filterType.isNullOrBlank()) {
+                whereClauses.add("m.type = ?")
+                whereArgs.add(filterType)
             }
+            val whereSql = if (whereClauses.isEmpty()) "" else "WHERE ${whereClauses.joinToString(" AND ")}"
+            val orderSql = if (prioritizePinned) "m.is_pinned DESC, m.created_at DESC" else "m.created_at DESC"
 
             val widgetItemsArray = JSONArray()
-            val limit = candidates.size.coerceAtMost(maxItems)
-            for (i in 0 until limit) {
-                val orig = candidates[i]
-                val row = JSONObject().apply {
-                    put("id", orig.optString("id", ""))
-                    put("type", orig.optString("type", "text"))
-                    put("title", orig.optString("title", ""))
-                    val d = orig.optString("domain", "")
-                    val fn = orig.optString("fileName", "")
-                    val c = orig.optString("content", "")
-                    put(
-                        "subtitle",
-                        if (d.isNotEmpty()) d
-                        else if (fn.isNotEmpty()) fn
-                        else if (c.length > 70) "${c.substring(0, 70)}…" else c
-                    )
-                    val fp = orig.optString("filePath", "")
-                    if (fp.isNotEmpty()) put("filePath", fp)
-                    val mt = orig.optString("mimeType", "")
-                    if (mt.isNotEmpty()) put("mimeType", mt)
-                    put("isPinned", orig.optBoolean("isPinned", false))
-                    put("createdAt", orig.optString("createdAt", ""))
-                    val tArr = orig.optJSONArray("tags")
-                    if (tArr != null && tArr.length() > 0) {
-                        val strList = (0 until tArr.length().coerceAtMost(3)).map {
-                            getLocalizedTagLabel(lang, tArr.optString(it))
+            db.rawQuery(
+                "SELECT m.id, m.type, m.title, m.domain, m.file_name, m.content, m.file_path, m.mime_type, m.is_pinned, m.created_at FROM memory_items m $whereSql ORDER BY $orderSql LIMIT ?",
+                (whereArgs + maxItems.toString()).toTypedArray()
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    val id = cursor.getString(0) ?: ""
+                    val type = cursor.getString(1) ?: "text"
+                    val title = cursor.getString(2) ?: ""
+                    val d = cursor.getString(3) ?: ""
+                    val fn = cursor.getString(4) ?: ""
+                    val c = cursor.getString(5) ?: ""
+                    val fp = cursor.getString(6) ?: ""
+                    val mt = cursor.getString(7) ?: ""
+                    val isPinned = cursor.getInt(8) == 1
+                    val createdAt = cursor.getString(9) ?: ""
+
+                    val tagLabels = mutableListOf<String>()
+                    db.rawQuery(
+                        "SELECT tag FROM item_tags WHERE item_id = ? LIMIT 3",
+                        arrayOf(id)
+                    ).use { tc ->
+                        while (tc.moveToNext()) {
+                            tagLabels.add(getLocalizedTagLabel(lang, tc.getString(0) ?: ""))
                         }
-                        put("tags", strList.joinToString(" · "))
                     }
+
+                    val row = JSONObject().apply {
+                        put("id", id)
+                        put("type", type)
+                        put("title", title)
+                        put(
+                            "subtitle",
+                            if (d.isNotEmpty()) d
+                            else if (fn.isNotEmpty()) fn
+                            else if (c.length > 70) "${c.substring(0, 70)}…" else c
+                        )
+                        if (fp.isNotEmpty()) put("filePath", fp)
+                        if (mt.isNotEmpty()) put("mimeType", mt)
+                        put("isPinned", isPinned)
+                        put("createdAt", createdAt)
+                        if (tagLabels.isNotEmpty()) {
+                            put("tags", tagLabels.joinToString(" · "))
+                        }
+                    }
+                    widgetItemsArray.put(row)
                 }
-                widgetItemsArray.put(row)
             }
 
+            val limit = widgetItemsArray.length()
             val payloadObj = JSONObject().apply {
                 put("maxItems", maxItems)
                 put("prioritizePinned", prioritizePinned)
                 put("showTags", showTags)
-                put("totalCount", allItems.length())
+                put("totalCount", totalCount)
                 put("items", widgetItemsArray)
                 put("countLabel", getLocalizedCountLabel(lang, limit, maxItems))
-                put("subtitleLabel", getLocalizedSubtitleLabel(lang, allItems.length()))
+                put("subtitleLabel", getLocalizedSubtitleLabel(lang, totalCount))
                 put("addBtnLabel", addBtnLabel)
                 put("viewAllBtnLabel", viewAllBtnLabel)
                 put("emptyLabel", emptyLabel)
@@ -674,6 +852,18 @@ class ShareReceiverActivity : Activity() {
             "pt" -> "Arquivo muito grande (limite: $maxMb MB)"
             "zh" -> "文件过大（限制：$maxMb MB）"
             else -> "File too large (limit: $maxMb MB)"
+        }
+    }
+
+    private fun getLocalizedToastBackupRejected(lang: String): String {
+        return when (lang) {
+            "it" -> "File di backup Keep in Mind: usa Impostazioni → Importa Backup"
+            "es" -> "Archivo de respaldo de Keep in Mind: usa Ajustes → Importar respaldo"
+            "fr" -> "Sauvegarde Keep in Mind : utilisez Paramètres → Importer"
+            "de" -> "Keep in Mind-Backup: Nutzen Sie Einstellungen → Backup importieren"
+            "pt" -> "Backup do Keep in Mind: use Configurações → Importar backup"
+            "zh" -> "Keep in Mind 备份文件：请使用 设置 → 导入备份"
+            else -> "Keep in Mind backup file: use Settings → Import Backup"
         }
     }
 

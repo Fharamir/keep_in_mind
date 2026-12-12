@@ -25,6 +25,7 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   final TextEditingController _searchController = TextEditingController();
+  final ScrollController _scrollController = ScrollController();
   StreamSubscription<SharedIncomingPayload>? _shareSub;
   int _selectedNavIndex = 0;
 
@@ -32,13 +33,24 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _scrollController.addListener(_onScroll);
     _shareSub = widget.shareService.incomingStream.listen(_onIncomingPayload);
+  }
+
+  void _onScroll() {
+    if (!_scrollController.hasClients) return;
+    final pos = _scrollController.position;
+    if (pos.pixels >= pos.maxScrollExtent - 350) {
+      widget.storage.loadMore();
+    }
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _shareSub?.cancel();
+    _scrollController.removeListener(_onScroll);
+    _scrollController.dispose();
     _searchController.dispose();
     super.dispose();
   }
@@ -69,7 +81,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     // Open specific item from widget
     if (payload.openItemId != null && payload.openItemId!.isNotEmpty) {
       await widget.storage.reloadFromDisk();
-      final target = widget.storage.getById(payload.openItemId!);
+      final target = await widget.storage.fetchById(payload.openItemId!);
       if (target != null && mounted) {
         _openDetail(target, openedFromWidget: true);
       }
@@ -254,6 +266,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final items = widget.storage.filteredItems;
 
     return CustomScrollView(
+      controller: _scrollController,
       slivers: [
         SliverToBoxAdapter(
           child: Padding(
@@ -266,9 +279,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             hasScrollBody: false,
             child: _buildEmptyState(scheme),
           )
-        else
+        else ...[
           SliverPadding(
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
             sliver: SliverList.builder(
               itemCount: items.length,
               itemBuilder: (context, index) {
@@ -287,6 +300,22 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               },
             ),
           ),
+          if (widget.storage.isLoadingMore)
+            const SliverToBoxAdapter(
+              child: Padding(
+                padding: EdgeInsets.only(bottom: 96),
+                child: Center(
+                  child: SizedBox(
+                    width: 24,
+                    height: 24,
+                    child: CircularProgressIndicator(strokeWidth: 2.5),
+                  ),
+                ),
+              ),
+            )
+          else
+            const SliverToBoxAdapter(child: SizedBox(height: 80)),
+        ],
       ],
     );
   }

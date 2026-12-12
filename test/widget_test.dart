@@ -1,3 +1,5 @@
+import 'dart:io';
+import 'package:archive/archive_io.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter/services.dart';
@@ -5,19 +7,28 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:keep_in_mind/l10n/app_localizations.dart';
 import 'package:keep_in_mind/main.dart';
 import 'package:keep_in_mind/models/memory_item.dart';
+import 'package:keep_in_mind/services/memory_database.dart';
 import 'package:keep_in_mind/services/share_intent_service.dart';
 import 'package:keep_in_mind/services/storage_service.dart';
 import 'package:keep_in_mind/services/widget_sync_service.dart';
 import 'package:keep_in_mind/ui/screens/widget_settings_screen.dart';
+import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  sqfliteFfiInit();
+  databaseFactory = databaseFactoryFfi;
 
   const widgetChannel = MethodChannel('dev.fharamir.keepinmind/widget');
+  const pathProviderChannel = MethodChannel('plugins.flutter.io/path_provider');
   String? lastWidgetPayloadJson;
+  late Directory tempTestDir;
 
-  setUp(() {
+  setUp(() async {
+    tempTestDir = await Directory.systemTemp.createTemp('kim_test_');
+    await databaseFactory.setDatabasesPath(tempTestDir.path);
     lastWidgetPayloadJson = null;
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(widgetChannel, (MethodCall call) async {
@@ -28,11 +39,22 @@ void main() {
       }
       return null;
     });
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(pathProviderChannel, (MethodCall call) async {
+      return tempTestDir.path;
+    });
   });
 
-  tearDown(() {
+  tearDown(() async {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(widgetChannel, null);
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(pathProviderChannel, null);
+    if (await tempTestDir.exists()) {
+      try {
+        await tempTestDir.delete(recursive: true);
+      } catch (_) {}
+    }
   });
 
   group('Keep in Mind - MemoryItem & Share to Self Parser', () {
@@ -129,7 +151,7 @@ void main() {
   testWidgets('KeepInMindApp mostra la libreria locale e riceve Share to Self',
       (WidgetTester tester) async {
     SharedPreferences.setMockInitialValues({});
-    final storage = StorageService();
+    final storage = StorageService(useDatabase: false);
     await storage.init();
     await storage.setLanguageOverride('it');
 
@@ -173,7 +195,7 @@ void main() {
     });
 
     SharedPreferences.setMockInitialValues({});
-    final storage = StorageService();
+    final storage = StorageService(useDatabase: false);
     await storage.init();
     await storage.setLanguageOverride('it');
 
@@ -288,7 +310,7 @@ void main() {
       });
 
       SharedPreferences.setMockInitialValues({});
-      final storage = StorageService();
+      final storage = StorageService(useDatabase: false);
       await storage.init();
 
       final shareService = ShareIntentService();
@@ -347,7 +369,7 @@ void main() {
       });
 
       SharedPreferences.setMockInitialValues({});
-      final storage = StorageService();
+      final storage = StorageService(useDatabase: false);
       await storage.init();
 
       await tester.pumpWidget(
@@ -424,9 +446,10 @@ void main() {
       expect(corruptedItem.isPinned, isTrue);
     });
 
-    test('Import Backup JSON preserva base64Data se filePath non esiste sul dispositivo', () async {
+    test('Import Backup JSON converte base64Data legacy in file reale su disco', () async {
       SharedPreferences.setMockInitialValues({});
-      final storage = StorageService();
+      final db = MemoryDatabase(databasePathOverride: p.join(tempTestDir.path, 'legacy_b64.db'));
+      final storage = StorageService(database: db);
       await storage.init();
 
       const backupWithBase64 = '''
@@ -451,8 +474,106 @@ void main() {
       expect(result['addedCount'], 1);
 
       final imported = storage.allItems.firstWhere((e) => e.id == 'item-with-base64');
-      expect(imported.base64Data, isNotNull);
-      expect(imported.base64Data!.isNotEmpty, isTrue);
+      expect(imported.filePath, isNotNull);
+      expect(File(imported.filePath!).existsSync(), isTrue);
+      expect(imported.base64Data, isNull);
+      await db.close();
+    });
+
+    test('Scalabilità SQLite: 5000 note con paginazione, ricerca e widget query', () async {
+      SharedPreferences.setMockInitialValues({});
+      final db = MemoryDatabase(databasePathOverride: p.join(tempTestDir.path, 'scale_5000.db'));
+      final now = DateTime.now();
+      final items = List.generate(
+        5000,
+        (i) => MemoryItem(
+          id: 'note-$i',
+          type: i % 3 == 0 ? MemoryItemType.link : MemoryItemType.text,
+          title: 'Nota numero $i',
+          content: i == 42 ? 'Contenuto speciale segreto' : 'Testo di prova $i',
+          url: i % 3 == 0 ? 'https://example.com/$i' : null,
+          tags: [i % 2 == 0 ? 'lavoro' : 'nota'],
+          isPinned: i == 10,
+          createdAt: now.subtract(Duration(seconds: i)),
+        ),
+      );
+
+      await db.insertItemsBatch(items, customTags: {'lavoro'});
+
+      final storage = StorageService(database: db);
+      await storage.init(seedIfFirstRun: false);
+
+      expect(storage.totalItemsCount, 5000);
+      expect(storage.pinnedCount, 1);
+      expect(storage.filteredItems.length, StorageService.pageSize);
+      expect(storage.hasMoreItems, isTrue);
+      expect(storage.filteredItems.first.id, 'note-10'); // Pinned first
+
+      await storage.loadMore();
+      expect(storage.filteredItems.length, StorageService.pageSize * 2);
+
+      // Widget query uses LIMIT 5 directly in SQL
+      expect(storage.widgetItems.length, 3);
+      expect(storage.widgetItems.first.id, 'note-10');
+
+      // Direct search on 5000 items
+      final found = await db.queryItems(searchQuery: 'segreto');
+      expect(found.length, 1);
+      expect(found.first.id, 'note-42');
+
+      await db.close();
+    });
+
+    test('Export e Import via file .zip con allegati reali e zero base64', () async {
+      SharedPreferences.setMockInitialValues({});
+      final db1 = MemoryDatabase(databasePathOverride: p.join(tempTestDir.path, 'export_src.db'));
+      final storage1 = StorageService(database: db1);
+      await storage1.init(seedIfFirstRun: false);
+
+      // Crea una nota testuale e una con allegato binario reale
+      await storage1.addSharedOrManualItem(
+        rawText: 'Nota importante per cloud',
+        rawSubject: 'Test Cloud',
+      );
+      final sampleBytes = Uint8List.fromList([1, 2, 3, 4, 5, 6, 7, 8]);
+      await storage1.addSharedOrManualItem(
+        rawSubject: 'Foto Test',
+        fileName: 'test_pic.png',
+        mimeType: 'image/png',
+        fileBytes: sampleBytes,
+      );
+
+      final zipPath = await storage1.exportBackupZipFile();
+      expect(File(zipPath).existsSync(), isTrue);
+
+      // Verifica contenuto archivio
+      final archive = ZipDecoder().decodeBytes(File(zipPath).readAsBytesSync());
+      final entryNames = archive.files.map((f) => f.name).toList();
+      expect(entryNames, contains('backup.json'));
+      expect(entryNames.any((n) => n.startsWith('attachments/')), isTrue);
+
+      // Importa in un nuovo DB pulito
+      final db2 = MemoryDatabase(databasePathOverride: p.join(tempTestDir.path, 'import_dst.db'));
+      final storage2 = StorageService(database: db2);
+      await storage2.init(seedIfFirstRun: false);
+
+      final res = await storage2.importBackupFromFile(zipPath);
+      expect(res['addedCount'], 2);
+      expect(storage2.totalItemsCount, 2);
+
+      final restoredImg = storage2.allItems.firstWhere((e) => e.title == 'Foto Test');
+      expect(restoredImg.filePath, isNotNull);
+      expect(File(restoredImg.filePath!).existsSync(), isTrue);
+      expect(File(restoredImg.filePath!).readAsBytesSync(), sampleBytes);
+      expect(restoredImg.base64Data, isNull);
+
+      // Re-import dello stesso zip: deduplicazione O(1), nessun duplicato aggiunto
+      final resDup = await storage2.importBackupFromFile(zipPath);
+      expect(resDup['addedCount'], 0);
+      expect(resDup['skippedDuplicates'], 2);
+
+      await db1.close();
+      await db2.close();
     });
 
   });

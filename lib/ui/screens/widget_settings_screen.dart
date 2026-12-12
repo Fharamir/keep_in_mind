@@ -1,11 +1,10 @@
-import 'dart:convert';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../../l10n/app_localizations.dart';
 import '../../models/memory_item.dart';
+import '../../services/backup_service.dart';
 import '../../services/storage_service.dart';
 import '../../utils/tag_helper.dart';
 import '../widgets/home_widget_preview.dart';
@@ -53,7 +52,7 @@ class WidgetConfigView extends StatelessWidget {
             HomeWidgetPreview(
               items: widgetItems,
               config: config,
-              totalCount: storage.allItems.length,
+              totalCount: storage.totalItemsCount,
               onQuickAddTap: onQuickAddTap,
               onViewAllTap: onViewAllTap,
               onItemTap: (item) {
@@ -214,8 +213,8 @@ class WidgetConfigView extends StatelessWidget {
   }
 }
 
-/// App settings, JSON backup/restore, and privacy view.
-class AppAndExportView extends StatelessWidget {
+/// App settings, file backup/restore, and privacy view.
+class AppAndExportView extends StatefulWidget {
   final StorageService storage;
 
   const AppAndExportView({
@@ -224,15 +223,24 @@ class AppAndExportView extends StatelessWidget {
   });
 
   @override
+  State<AppAndExportView> createState() => _AppAndExportViewState();
+}
+
+class _AppAndExportViewState extends State<AppAndExportView> {
+  bool _isExporting = false;
+  bool _isImporting = false;
+
+  StorageService get storage => widget.storage;
+
+  @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
 
     return ListenableBuilder(
       listenable: storage,
       builder: (context, _) {
-        final totalItems = storage.allItems.length;
-        final pinnedCount =
-            storage.allItems.where((item) => item.isPinned).length;
+        final totalItems = storage.totalItemsCount;
+        final pinnedCount = storage.pinnedCount;
         final tagsCount = storage.availableTags.length;
 
         return ListView(
@@ -423,34 +431,32 @@ class AppAndExportView extends StatelessWidget {
               runSpacing: 10,
               children: [
                 FilledButton.icon(
-                  onPressed: () {
-                    final json = storage.exportBackupJson();
-                    SharePlus.instance.share(
-                      ShareParams(
-                        text: json,
-                        subject: 'Keep in Mind Backup',
-                      ),
-                    );
-                  },
-                  icon: const Icon(Icons.ios_share_rounded, size: 18),
+                  onPressed: (_isExporting || _isImporting)
+                      ? null
+                      : () => _handleExportBackup(context),
+                  icon: _isExporting
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Colors.white,
+                          ),
+                        )
+                      : const Icon(Icons.ios_share_rounded, size: 18),
                   label: Text(strings.btnExportJson),
                 ),
                 OutlinedButton.icon(
-                  onPressed: () {
-                    final json = storage.exportBackupJson();
-                    Clipboard.setData(ClipboardData(text: json));
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(
-                        content: Text(strings.copiedToClipboard),
-                      ),
-                    );
-                  },
-                  icon: const Icon(Icons.copy_all_rounded, size: 18),
-                  label: Text(strings.btnCopyJson),
-                ),
-                OutlinedButton.icon(
-                  onPressed: () => _showImportDialog(context),
-                  icon: const Icon(Icons.restore_page_outlined, size: 18),
+                  onPressed: (_isExporting || _isImporting)
+                      ? null
+                      : () => _handleImportBackupFile(context),
+                  icon: _isImporting
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.restore_page_outlined, size: 18),
                   label: Text(strings.btnImportJson),
                 ),
               ],
@@ -715,110 +721,68 @@ class AppAndExportView extends StatelessWidget {
     );
   }
 
-  void _showImportDialog(BuildContext context) {
-    final ctrl = TextEditingController();
+  Future<void> _handleExportBackup(BuildContext context) async {
     final strings = storage.l10n;
-
-    Future<void> processJsonString(String rawJson) async {
-      try {
-        final result = await storage.importBackupJson(rawJson);
-        final added = result['addedCount'] ?? 0;
-        final merged = result['mergedTagsCount'] ?? 0;
-
-        if (context.mounted) {
-          Navigator.of(context).pop();
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text(strings.importSuccessMessage(added, merged)),
-              behavior: SnackBarBehavior.floating,
-            ),
-          );
-        }
-      } catch (e) {
-        if (context.mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text(strings.importEmptyOrInvalidError),
-              behavior: SnackBarBehavior.floating,
-            ),
-          );
-        }
+    setState(() => _isExporting = true);
+    try {
+      final zipPath = await storage.exportBackupZipFile();
+      await BackupService.shareBackupFile(
+        zipPath,
+        subject: 'Keep in Mind Backup',
+        chooserTitle: strings.btnExportJson,
+      );
+    } catch (_) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(strings.filePickError),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isExporting = false);
       }
     }
+  }
 
-    showDialog<void>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(strings.importDialogTitle),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              strings.importDialogInstruction,
-              style: const TextStyle(fontSize: 13),
-            ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: ctrl,
-              maxLines: 5,
-              decoration: InputDecoration(
-                hintText: strings.importPasteHint,
-                border: const OutlineInputBorder(),
-              ),
-            ),
-            const SizedBox(height: 12),
-            OutlinedButton.icon(
-              onPressed: () async {
-                try {
-                  final file = await FilePicker.pickFile(
-                    type: FileType.custom,
-                    allowedExtensions: ['json', 'txt'],
-                  );
-                  if (file != null) {
-                    final bytes = await file.readAsBytes();
-                    if (bytes.length > 15 * 1024 * 1024) {
-                      if (ctx.mounted) {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(
-                            content: Text(strings.fileTooBigError(15)),
-                            behavior: SnackBarBehavior.floating,
-                          ),
-                        );
-                      }
-                      return;
-                    }
-                    final jsonStr = utf8.decode(bytes);
-                    if (ctx.mounted) {
-                      Navigator.of(ctx).pop();
-                    }
-                    await processJsonString(jsonStr);
-                  }
-                } catch (_) {
-                  if (ctx.mounted) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(content: Text(strings.filePickError)),
-                    );
-                  }
-                }
-              },
-              icon: const Icon(Icons.folder_open_rounded, size: 18),
-              label: Text(strings.btnChooseFile),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: Text(strings.actionCancel),
+  Future<void> _handleImportBackupFile(BuildContext context) async {
+    final strings = storage.l10n;
+    try {
+      final file = await FilePicker.pickFile(
+        type: FileType.custom,
+        allowedExtensions: ['zip', 'json'],
+      );
+      if (file == null || file.path == null || file.path!.isEmpty) return;
+
+      if (mounted) setState(() => _isImporting = true);
+      final result = await storage.importBackupFromFile(file.path!);
+      final added = result['addedCount'] ?? 0;
+      final merged = result['mergedTagsCount'] ?? 0;
+
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(strings.importSuccessMessage(added, merged)),
+            behavior: SnackBarBehavior.floating,
           ),
-          FilledButton(
-            onPressed: () => processJsonString(ctrl.text.trim()),
-            child: Text(strings.btnConfirmImport),
+        );
+      }
+    } catch (_) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(strings.importEmptyOrInvalidError),
+            behavior: SnackBarBehavior.floating,
           ),
-        ],
-      ),
-    );
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isImporting = false);
+      }
+    }
   }
 
   void _confirmClearAll(BuildContext context) {

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:isolate';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -8,6 +9,8 @@ import '../l10n/app_localizations.dart';
 import '../models/memory_item.dart';
 import '../utils/local_file_helper.dart';
 import '../utils/tag_helper.dart';
+import 'backup_service.dart';
+import 'memory_database.dart';
 import 'widget_sync_service.dart';
 
 class StorageService extends ChangeNotifier {
@@ -19,6 +22,8 @@ class StorageService extends ChangeNotifier {
   static const String _maxAudioDurationKey = 'kim_max_audio_seconds_v1';
   static const String _maxFileSizeKey = 'kim_max_file_size_mb_v1';
   static const String _languageOverrideKey = 'kim_language_override_v1';
+
+  static const int pageSize = 60;
 
   /// Available options for max audio recording duration in seconds (0 = no limit).
   static const List<int> audioDurationOptionsSeconds = [
@@ -77,9 +82,24 @@ class StorageService extends ChangeNotifier {
   }
 
   final Uuid _uuid = const Uuid();
+  final MemoryDatabase _db;
+  final bool _useDatabase;
   SharedPreferences? _prefs;
 
+  StorageService({
+    MemoryDatabase? database,
+    bool? useDatabase,
+  })  : _db = database ?? MemoryDatabase(),
+        _useDatabase = useDatabase ?? !kIsWeb;
+
   List<MemoryItem> _items = [];
+  List<MemoryItem> _widgetItems = [];
+  int _totalItemsCount = 0;
+  int _pinnedCount = 0;
+  bool _hasMoreItems = false;
+  bool _isLoadingMore = false;
+  Timer? _searchDebounce;
+
   final Set<String> _customTags = {};
   WidgetConfig _widgetConfig = const WidgetConfig(
     maxItems: 3,
@@ -98,6 +118,12 @@ class StorageService extends ChangeNotifier {
   bool _isLoaded = false;
 
   List<MemoryItem> get allItems => List.unmodifiable(_items);
+  int get totalItemsCount => _useDatabase ? _totalItemsCount : _items.length;
+  int get pinnedCount => _useDatabase
+      ? _pinnedCount
+      : _items.where((item) => item.isPinned).length;
+  bool get hasMoreItems => _useDatabase ? _hasMoreItems : false;
+  bool get isLoadingMore => _isLoadingMore;
   WidgetConfig get widgetConfig => _widgetConfig;
   String get searchQuery => _searchQuery;
   MemoryItemType? get selectedTypeFilter => _selectedTypeFilter;
@@ -132,8 +158,9 @@ class StorageService extends ChangeNotifier {
   }
 
   /// Items selected for the home screen widget.
-  List<MemoryItem> get widgetItems =>
-      WidgetSyncService.selectWidgetItems(_items, _widgetConfig);
+  List<MemoryItem> get widgetItems => _useDatabase
+      ? List.unmodifiable(_widgetItems)
+      : WidgetSyncService.selectWidgetItems(_items, _widgetConfig);
 
   static const List<String> defaultTags = [
     'immagine',
@@ -147,10 +174,12 @@ class StorageService extends ChangeNotifier {
   /// All unique tags in the local library, including defaults.
   List<String> get availableTags {
     final tagSet = <String>{...defaultTags, ..._customTags};
-    for (final item in _items) {
-      for (final tag in item.tags) {
-        if (!_deprecatedSeedTags.contains(tag)) {
-          tagSet.add(tag);
+    if (!_useDatabase) {
+      for (final item in _items) {
+        for (final tag in item.tags) {
+          if (!_deprecatedSeedTags.contains(tag)) {
+            tagSet.add(tag);
+          }
         }
       }
     }
@@ -159,6 +188,9 @@ class StorageService extends ChangeNotifier {
 
   /// Filtered and sorted items for the main feed.
   List<MemoryItem> get filteredItems {
+    if (_useDatabase) {
+      return List.unmodifiable(_items);
+    }
     final q = _searchQuery.trim().toLowerCase();
     final filtered = _items.where((item) {
       if (_onlyPinnedFilter && !item.isPinned) return false;
@@ -193,16 +225,41 @@ class StorageService extends ChangeNotifier {
   }
 
   Future<void> _syncWidget() async {
-    await WidgetSyncService.syncWidget(
-      allItems: _items,
-      config: _widgetConfig,
-      l10n: l10n,
-    );
+    if (_useDatabase) {
+      if (!_db.isOpen) return;
+      try {
+        _widgetItems = await _db.getWidgetItems(
+          limit: _widgetConfig.maxItems,
+          prioritizePinned: _widgetConfig.prioritizePinned,
+          filterType: _widgetConfig.filterType,
+          filterTag: _widgetConfig.filterTag,
+        );
+        await WidgetSyncService.syncWidgetPayload(
+          widgetItems: _widgetItems,
+          totalCount: _totalItemsCount,
+          config: _widgetConfig,
+          l10n: l10n,
+        );
+      } catch (_) {}
+    } else {
+      await WidgetSyncService.syncWidget(
+        allItems: _items,
+        config: _widgetConfig,
+        l10n: l10n,
+      );
+    }
   }
 
   Future<void> init({bool seedIfFirstRun = true}) async {
     _prefs = await SharedPreferences.getInstance();
-    _loadFromPrefs(seedIfFirstRun: seedIfFirstRun);
+    _loadPrefsSettings();
+    if (_useDatabase) {
+      await _db.open();
+      await _migrateFromPrefsIfNeeded(seedIfFirstRun: seedIfFirstRun);
+      await _refreshFromDatabase(resetPagination: true);
+    } else {
+      _loadLegacyItemsFromPrefs(seedIfFirstRun: seedIfFirstRun);
+    }
     _isLoaded = true;
     notifyListeners();
     unawaited(_syncWidget());
@@ -213,12 +270,81 @@ class StorageService extends ChangeNotifier {
     final prefs = _prefs ?? await SharedPreferences.getInstance();
     _prefs = prefs;
     await prefs.reload();
-    _loadFromPrefs(seedIfFirstRun: false);
+    _loadPrefsSettings();
+    if (_useDatabase) {
+      await _refreshFromDatabase(resetPagination: true);
+    } else {
+      _loadLegacyItemsFromPrefs(seedIfFirstRun: false);
+    }
     notifyListeners();
     unawaited(_syncWidget());
   }
 
-  void _loadFromPrefs({required bool seedIfFirstRun}) {
+  Future<void> loadMore() async {
+    if (!_useDatabase || !_hasMoreItems || _isLoadingMore) return;
+    _isLoadingMore = true;
+    notifyListeners();
+    try {
+      final nextPage = await _db.queryItems(
+        searchQuery: _searchQuery,
+        typeFilter: _selectedTypeFilter,
+        tagFilter: _selectedTagFilter,
+        onlyPinned: _onlyPinnedFilter,
+        limit: pageSize,
+        offset: _items.length,
+      );
+      _items = [..._items, ...nextPage];
+      _hasMoreItems = nextPage.length == pageSize;
+    } finally {
+      _isLoadingMore = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> _refreshFromDatabase({required bool resetPagination}) async {
+    final limit = resetPagination
+        ? pageSize
+        : (_items.length > pageSize ? _items.length : pageSize);
+    final results = await Future.wait([
+      _db.queryItems(
+        searchQuery: _searchQuery,
+        typeFilter: _selectedTypeFilter,
+        tagFilter: _selectedTagFilter,
+        onlyPinned: _onlyPinnedFilter,
+        limit: limit,
+        offset: 0,
+      ),
+      _db.getStats(),
+      _db.getAllTags(),
+      _db.getWidgetItems(
+        limit: _widgetConfig.maxItems,
+        prioritizePinned: _widgetConfig.prioritizePinned,
+        filterType: _widgetConfig.filterType,
+        filterTag: _widgetConfig.filterTag,
+      ),
+    ]);
+
+    _items = results[0] as List<MemoryItem>;
+    _hasMoreItems = _items.length >= limit &&
+        (_items.length % pageSize == 0 || !resetPagination);
+    if (resetPagination) {
+      _hasMoreItems = _items.length == pageSize;
+    }
+    final stats = results[1] as MemoryStats;
+    _totalItemsCount = stats.totalCount;
+    _pinnedCount = stats.pinnedCount;
+
+    final dbTags = results[2] as Set<String>;
+    _customTags.clear();
+    for (final t in dbTags) {
+      if (!_deprecatedSeedTags.contains(t) && !defaultTags.contains(t)) {
+        _customTags.add(t);
+      }
+    }
+    _widgetItems = results[3] as List<MemoryItem>;
+  }
+
+  void _loadPrefsSettings() {
     final prefs = _prefs;
     if (prefs == null) return;
 
@@ -258,6 +384,69 @@ class StorageService extends ChangeNotifier {
         );
       } catch (_) {}
     }
+  }
+
+  Future<void> _migrateFromPrefsIfNeeded({required bool seedIfFirstRun}) async {
+    final prefs = _prefs;
+    if (prefs == null) return;
+
+    final rawItems = prefs.getString(_itemsStorageKey);
+    if (rawItems != null && rawItems.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(rawItems) as List<dynamic>;
+        final migratedItems = <MemoryItem>[];
+        for (final entry in decoded) {
+          if (entry is! Map) continue;
+          var item = MemoryItem.fromJson(Map<String, dynamic>.from(entry));
+          if (item.tags.any(_deprecatedSeedTags.contains)) {
+            item = item.copyWith(
+              tags: item.tags
+                  .where((t) => !_deprecatedSeedTags.contains(t))
+                  .toList(),
+            );
+          }
+
+          // Convert legacy base64Data to real file on disk if filePath is missing
+          String? safePath = item.filePath;
+          if ((safePath == null || safePath.isEmpty) &&
+              item.base64Data != null &&
+              item.base64Data!.isNotEmpty) {
+            try {
+              final bytes = base64Decode(item.base64Data!);
+              safePath = await LocalFileHelper.persistFileLocally(
+                bytes: bytes,
+                fileName: item.fileName ?? 'restored_attachment',
+              );
+            } catch (_) {}
+          }
+
+          migratedItems.add(
+            item.copyWith(
+              filePath: safePath,
+              base64Data: null,
+            ),
+          );
+        }
+        await _db.insertItemsBatch(migratedItems, customTags: _customTags);
+        await prefs.remove(_itemsStorageKey);
+        await prefs.setBool(_seededKey, true);
+      } catch (_) {}
+      return;
+    }
+
+    final stats = await _db.getStats();
+    if (stats.totalCount == 0 &&
+        seedIfFirstRun &&
+        !(prefs.getBool(_seededKey) ?? false)) {
+      final welcome = _createWelcomeItems();
+      await _db.insertItemsBatch(welcome, customTags: _customTags);
+      await prefs.setBool(_seededKey, true);
+    }
+  }
+
+  void _loadLegacyItemsFromPrefs({required bool seedIfFirstRun}) {
+    final prefs = _prefs;
+    if (prefs == null) return;
 
     final rawItems = prefs.getString(_itemsStorageKey);
     if (rawItems != null && rawItems.isNotEmpty) {
@@ -292,15 +481,12 @@ class StorageService extends ChangeNotifier {
   Future<void> _saveItemsToPrefs() async {
     final prefs = _prefs;
     if (prefs == null) return;
-    final encoded = jsonEncode(_items.map((e) => e.toJson()).toList());
-    await prefs.setString(_itemsStorageKey, encoded);
+    if (!_useDatabase) {
+      final encoded = jsonEncode(_items.map((e) => e.toJson()).toList());
+      await prefs.setString(_itemsStorageKey, encoded);
+    }
     await prefs.setStringList(_customTagsKey, _customTags.toList());
-    unawaited(
-      WidgetSyncService.syncWidget(
-        allItems: _items,
-        config: _widgetConfig,
-      ),
-    );
+    unawaited(_syncWidget());
   }
 
   Future<MemoryItem> addSharedOrManualItem({
@@ -318,7 +504,6 @@ class StorageService extends ChangeNotifier {
   }) async {
     String? persistedPath = filePath;
     int? resolvedSize = fileSizeBytes;
-    String? resolvedBase64 = base64Data;
 
     final effectiveName = fileName ??
         (filePath != null ? filePath.split(RegExp(r'[/\\]')).last : 'allegato');
@@ -332,12 +517,15 @@ class StorageService extends ChangeNotifier {
       );
       resolvedSize ??=
           fileBytes?.length ?? await LocalFileHelper.getFileSize(persistedPath);
-
-      if (resolvedBase64 == null &&
-          fileBytes != null &&
-          fileBytes.length <= 1500 * 1024) {
-        resolvedBase64 = base64Encode(fileBytes);
-      }
+    } else if (base64Data != null && base64Data.isNotEmpty) {
+      try {
+        final decodedBytes = base64Decode(base64Data);
+        persistedPath = await LocalFileHelper.persistFileLocally(
+          bytes: decodedBytes,
+          fileName: effectiveName,
+        );
+        resolvedSize ??= decodedBytes.length;
+      } catch (_) {}
     }
 
     final item = MemoryItem.fromSharedPayload(
@@ -348,19 +536,52 @@ class StorageService extends ChangeNotifier {
       fileName: fileName,
       mimeType: mimeType,
       fileSizeBytes: resolvedSize,
-      base64Data: resolvedBase64,
       customTags: customTags,
       isPinned: isPinned,
       source: source,
     );
 
-    _items.insert(0, item);
-    notifyListeners();
-    await _saveItemsToPrefs();
+    if (_useDatabase) {
+      final newCustomTags = item.tags
+          .where((t) => !defaultTags.contains(t) && !_deprecatedSeedTags.contains(t))
+          .toList();
+      await _db.insertItem(item);
+      if (newCustomTags.isNotEmpty) {
+        await _db.addCustomTags(newCustomTags);
+      }
+      await _refreshFromDatabase(resetPagination: false);
+      notifyListeners();
+      unawaited(_syncWidget());
+    } else {
+      _items.insert(0, item);
+      notifyListeners();
+      await _saveItemsToPrefs();
+    }
     return item;
   }
 
   Future<void> updateItem(MemoryItem updated) async {
+    if (_useDatabase) {
+      final previous = await _db.getById(updated.id);
+      if (previous == null) return;
+      if (previous.filePath != null &&
+          previous.filePath!.isNotEmpty &&
+          updated.filePath == null) {
+        await LocalFileHelper.deleteLocalFile(previous.filePath);
+      }
+      await _db.updateItem(updated);
+      final newCustomTags = updated.tags
+          .where((t) => !defaultTags.contains(t) && !_deprecatedSeedTags.contains(t))
+          .toList();
+      if (newCustomTags.isNotEmpty) {
+        await _db.addCustomTags(newCustomTags);
+      }
+      await _refreshFromDatabase(resetPagination: false);
+      notifyListeners();
+      unawaited(_syncWidget());
+      return;
+    }
+
     final index = _items.indexWhere((e) => e.id == updated.id);
     if (index == -1) return;
     final previous = _items[index];
@@ -405,6 +626,16 @@ class StorageService extends ChangeNotifier {
   }
 
   Future<void> togglePin(String id) async {
+    if (_useDatabase) {
+      final current = await _db.getById(id);
+      if (current == null) return;
+      await _db.updatePin(id, !current.isPinned);
+      await _refreshFromDatabase(resetPagination: false);
+      notifyListeners();
+      unawaited(_syncWidget());
+      return;
+    }
+
     final index = _items.indexWhere((e) => e.id == id);
     if (index == -1) return;
     final current = _items[index];
@@ -414,6 +645,19 @@ class StorageService extends ChangeNotifier {
   }
 
   Future<void> deleteItem(String id) async {
+    if (_useDatabase) {
+      final existing = await _db.getById(id);
+      if (existing == null) return;
+      await _db.deleteItem(id);
+      if (existing.filePath != null) {
+        await LocalFileHelper.deleteLocalFile(existing.filePath);
+      }
+      await _refreshFromDatabase(resetPagination: false);
+      notifyListeners();
+      unawaited(_syncWidget());
+      return;
+    }
+
     final index = _items.indexWhere((e) => e.id == id);
     if (index == -1) return;
     final removed = _items.removeAt(index);
@@ -425,6 +669,22 @@ class StorageService extends ChangeNotifier {
   }
 
   Future<void> clearAllItems() async {
+    if (_useDatabase) {
+      final paths = await _db.getAllAttachmentPaths();
+      for (final path in paths) {
+        await LocalFileHelper.deleteLocalFile(path);
+      }
+      await _db.clearAllItems();
+      _items = [];
+      _totalItemsCount = 0;
+      _pinnedCount = 0;
+      _hasMoreItems = false;
+      _widgetItems = [];
+      notifyListeners();
+      unawaited(_syncWidget());
+      return;
+    }
+
     for (final item in _items) {
       if (item.filePath != null) {
         await LocalFileHelper.deleteLocalFile(item.filePath);
@@ -442,6 +702,15 @@ class StorageService extends ChangeNotifier {
     return null;
   }
 
+  Future<MemoryItem?> fetchById(String id) async {
+    final inMem = getById(id);
+    if (inMem != null) return inMem;
+    if (_useDatabase) {
+      return _db.getById(id);
+    }
+    return null;
+  }
+
   Future<void> updateWidgetConfig(WidgetConfig newConfig) async {
     _widgetConfig = newConfig;
     notifyListeners();
@@ -449,33 +718,47 @@ class StorageService extends ChangeNotifier {
     if (prefs != null) {
       await prefs.setString(_widgetConfigKey, newConfig.toJsonString());
     }
-    unawaited(
-      WidgetSyncService.syncWidget(
-        allItems: _items,
-        config: _widgetConfig,
-      ),
-    );
+    unawaited(_syncWidget());
   }
 
   void setSearchQuery(String query) {
     if (_searchQuery == query) return;
     _searchQuery = query;
     notifyListeners();
+    if (_useDatabase) {
+      _searchDebounce?.cancel();
+      _searchDebounce = Timer(const Duration(milliseconds: 220), () async {
+        await _refreshFromDatabase(resetPagination: true);
+        notifyListeners();
+      });
+    }
   }
 
   void setTypeFilter(MemoryItemType? type) {
     _selectedTypeFilter = type;
-    notifyListeners();
+    if (_useDatabase) {
+      _refreshFromDatabase(resetPagination: true).then((_) => notifyListeners());
+    } else {
+      notifyListeners();
+    }
   }
 
   void setTagFilter(String? tag) {
     _selectedTagFilter = tag;
-    notifyListeners();
+    if (_useDatabase) {
+      _refreshFromDatabase(resetPagination: true).then((_) => notifyListeners());
+    } else {
+      notifyListeners();
+    }
   }
 
   void setOnlyPinnedFilter(bool value) {
     _onlyPinnedFilter = value;
-    notifyListeners();
+    if (_useDatabase) {
+      _refreshFromDatabase(resetPagination: true).then((_) => notifyListeners());
+    } else {
+      notifyListeners();
+    }
   }
 
   void resetFilters() {
@@ -483,73 +766,112 @@ class StorageService extends ChangeNotifier {
     _selectedTypeFilter = null;
     _selectedTagFilter = null;
     _onlyPinnedFilter = false;
-    notifyListeners();
+    _searchDebounce?.cancel();
+    if (_useDatabase) {
+      _refreshFromDatabase(resetPagination: true).then((_) => notifyListeners());
+    } else {
+      notifyListeners();
+    }
   }
 
-  String exportBackupJson() {
-    final payload = {
-      'app': 'Keep in Mind',
-      'version': 1,
-      'exportedAt': DateTime.now().toIso8601String(),
-      'widgetConfig': _widgetConfig.toJson(),
-      'customTags': _customTags.toList(),
-      'items': _items.map((e) => e.toJson()).toList(),
-    };
-    return const JsonEncoder.withIndent('  ').convert(payload);
+  @override
+  void dispose() {
+    _searchDebounce?.cancel();
+    super.dispose();
+  }
+
+  Future<void> closeDatabase() => _db.close();
+
+  /// Exports the entire library + attachments into a `.zip` file.
+  Future<String> exportBackupZipFile() async {
+    final itemsToExport = _useDatabase ? await _db.getAllItems() : _items;
+    return BackupService.exportBackupZip(
+      items: itemsToExport,
+      widgetConfig: _widgetConfig,
+      customTags: _customTags.toList(),
+    );
+  }
+
+  /// Imports a `.zip` or `.json` backup file using background Isolate parsing
+  /// and O(1) deduplication + SQLite batch insert.
+  Future<Map<String, int>> importBackupFromFile(String filePath) async {
+    final parsed = await BackupService.parseBackupFile(filePath);
+    return _applyParsedBackupPayload(parsed);
   }
 
   Future<Map<String, int>> importBackupJson(String jsonString) async {
-    // Limit payload size to 15 MB to prevent OOM denial of service
-    if (jsonString.length > 15 * 1024 * 1024) {
-      throw const FormatException('File o contenuto JSON troppo grande (max 15 MB)');
+    if (jsonString.length > BackupService.maxJsonBytes) {
+      throw const FormatException('File o contenuto JSON troppo grande');
     }
 
-    final dynamic decodedRaw = jsonDecode(jsonString);
-    final Map<String, dynamic> decoded;
+    final dynamic decodedRaw = await Isolate.run(() => jsonDecode(jsonString));
     final List<dynamic> rawList;
     final List<dynamic> rawCustomTags;
 
     if (decodedRaw is Map) {
-      decoded = Map<String, dynamic>.from(decodedRaw);
+      final decoded = Map<String, dynamic>.from(decodedRaw);
       rawList = (decoded['items'] as List<dynamic>?) ?? const [];
       rawCustomTags = (decoded['customTags'] as List<dynamic>?) ?? const [];
     } else if (decodedRaw is List) {
-      decoded = const {};
       rawList = decodedRaw;
       rawCustomTags = const [];
     } else {
-      throw const FormatException('Formato JSON non valido (previsto oggetto o lista)');
+      throw const FormatException(
+        'Formato JSON non valido (previsto oggetto o lista)',
+      );
     }
 
+    return _applyParsedBackupPayload(
+      ParsedBackupPayload(
+        rawItems: rawList,
+        rawCustomTags: rawCustomTags,
+      ),
+    );
+  }
+
+  Future<Map<String, int>> _applyParsedBackupPayload(
+    ParsedBackupPayload payload,
+  ) async {
     int addedCount = 0;
     int mergedTagsCount = 0;
     int skippedDuplicates = 0;
 
-    for (final t in rawCustomTags.take(100)) {
+    final newCustomTags = <String>{};
+    for (final t in payload.rawCustomTags) {
       final clean = t?.toString().trim().toLowerCase() ?? '';
       if (clean.isNotEmpty &&
           clean.length <= 40 &&
           !defaultTags.contains(clean) &&
           !_deprecatedSeedTags.contains(clean)) {
         if (_customTags.add(clean)) {
+          newCustomTags.add(clean);
           mergedTagsCount++;
         }
       }
     }
 
-    // Limit maximum items to prevent DoS / unbounded memory consumption
-    for (final raw in rawList.take(2000)) {
+    final DeduplicationIndex dedupIndex = _useDatabase
+        ? await _db.loadDeduplicationIndex()
+        : _buildInMemoryDedupIndex();
+
+    final toInsert = <MemoryItem>[];
+
+    for (final raw in payload.rawItems) {
       if (raw is! Map) continue;
       try {
         final rawMap = Map<String, dynamic>.from(raw);
         final importedItem = MemoryItem.fromJson(rawMap);
         if (importedItem.id.isEmpty && importedItem.title.isEmpty) continue;
 
-        // Verify attachment safety: ensure filePath is inside the app attachments folder,
-        // or restore from base64Data if importing onto a new device/install.
         String? safeFilePath;
-        if (importedItem.filePath != null && importedItem.filePath!.isNotEmpty) {
-          final isSafe = await LocalFileHelper.isSafeAttachmentPath(importedItem.filePath);
+        final relPath = rawMap['attachmentRelPath']?.toString();
+        if (relPath != null &&
+            payload.extractedAttachmentPaths.containsKey(relPath)) {
+          safeFilePath = payload.extractedAttachmentPaths[relPath];
+        } else if (importedItem.filePath != null &&
+            importedItem.filePath!.isNotEmpty) {
+          final isSafe =
+              await LocalFileHelper.isSafeAttachmentPath(importedItem.filePath);
           if (isSafe) {
             safeFilePath = importedItem.filePath;
           }
@@ -567,15 +889,18 @@ class StorageService extends ChangeNotifier {
           } catch (_) {}
         }
 
-        // Sanitize imported tags
         final cleanTags = importedItem.tags
             .map((e) => e.trim().toLowerCase())
-            .where((e) => e.isNotEmpty && e.length <= 40 && !_deprecatedSeedTags.contains(e))
+            .where((e) =>
+                e.isNotEmpty &&
+                e.length <= 40 &&
+                !_deprecatedSeedTags.contains(e))
             .take(20)
             .toList();
 
         for (final tag in cleanTags) {
           if (!defaultTags.contains(tag) && _customTags.add(tag)) {
+            newCustomTags.add(tag);
             mergedTagsCount++;
           }
         }
@@ -584,58 +909,57 @@ class StorageService extends ChangeNotifier {
           id: importedItem.id.isEmpty ? _uuid.v4() : importedItem.id,
           tags: cleanTags,
           filePath: safeFilePath,
+          base64Data: null,
           clearAttachment: safeFilePath == null &&
               importedItem.filePath != null &&
-              (importedItem.base64Data == null || importedItem.base64Data!.isEmpty),
+              (importedItem.base64Data == null ||
+                  importedItem.base64Data!.isEmpty),
         );
 
-        // Match duplicates by ID, URL, or title and content
-        final existingIndex = _items.indexWhere((existing) {
-          if (existing.id == fixedItem.id) return true;
-          if (existing.type == fixedItem.type) {
-            if (existing.url != null &&
-                fixedItem.url != null &&
-                existing.url!.trim().isNotEmpty &&
-                existing.url!.trim() == fixedItem.url!.trim()) {
-              return true;
+        final duplicateId = _findDuplicateId(dedupIndex, fixedItem);
+        if (duplicateId != null) {
+          if (_useDatabase) {
+            mergedTagsCount +=
+                await _db.mergeTagsForItem(duplicateId, fixedItem.tags);
+          } else {
+            final idx = _items.indexWhere((e) => e.id == duplicateId);
+            if (idx != -1) {
+              final current = _items[idx];
+              final mergedTags = {...current.tags, ...fixedItem.tags}.toList();
+              if (mergedTags.length > current.tags.length) {
+                _items[idx] = current.copyWith(tags: mergedTags);
+                mergedTagsCount++;
+              }
             }
-            if (existing.title.trim().toLowerCase() ==
-                    fixedItem.title.trim().toLowerCase() &&
-                existing.content.trim() == fixedItem.content.trim()) {
-              return true;
-            }
-          }
-          return false;
-        });
-
-        if (existingIndex != -1) {
-          // Merge new tags into existing duplicate
-          final current = _items[existingIndex];
-          final mergedTags = {...current.tags, ...fixedItem.tags}.toList();
-          if (mergedTags.length > current.tags.length) {
-            _items[existingIndex] = current.copyWith(tags: mergedTags);
-            mergedTagsCount++;
           }
           skippedDuplicates++;
         } else {
-          _items.insert(0, fixedItem);
+          _registerInDedupIndex(dedupIndex, fixedItem);
+          toInsert.add(fixedItem);
           addedCount++;
         }
       } catch (_) {
-        // Skip corrupted or unparsable individual item
         continue;
       }
     }
 
-    if (addedCount > 0 || mergedTagsCount > 0) {
-      _items.sort((a, b) {
-        if (a.isPinned != b.isPinned) {
-          return a.isPinned ? -1 : 1;
-        }
-        return b.createdAt.compareTo(a.createdAt);
-      });
-      notifyListeners();
-      await _saveItemsToPrefs();
+    if (toInsert.isNotEmpty || mergedTagsCount > 0) {
+      if (_useDatabase) {
+        await _db.insertItemsBatch(toInsert, customTags: newCustomTags);
+        await _refreshFromDatabase(resetPagination: true);
+        notifyListeners();
+        unawaited(_syncWidget());
+      } else {
+        _items.addAll(toInsert);
+        _items.sort((a, b) {
+          if (a.isPinned != b.isPinned) {
+            return a.isPinned ? -1 : 1;
+          }
+          return b.createdAt.compareTo(a.createdAt);
+        });
+        notifyListeners();
+        await _saveItemsToPrefs();
+      }
     }
 
     return {
@@ -643,6 +967,60 @@ class StorageService extends ChangeNotifier {
       'mergedTagsCount': mergedTagsCount,
       'skippedDuplicates': skippedDuplicates,
     };
+  }
+
+  String? _findDuplicateId(DeduplicationIndex index, MemoryItem item) {
+    if (index.ids.contains(item.id)) return item.id;
+    if (item.url != null && item.url!.trim().isNotEmpty) {
+      final byUrl =
+          index.urlToId[DeduplicationIndex.urlKey(item.type, item.url!)];
+      if (byUrl != null) return byUrl;
+    }
+    return index.titleContentToId[DeduplicationIndex.titleContentKey(
+      item.type,
+      item.title,
+      item.content,
+    )];
+  }
+
+  void _registerInDedupIndex(DeduplicationIndex index, MemoryItem item) {
+    index.ids.add(item.id);
+    if (item.url != null && item.url!.trim().isNotEmpty) {
+      index.urlToId[DeduplicationIndex.urlKey(item.type, item.url!)] = item.id;
+    }
+    index.titleContentToId[DeduplicationIndex.titleContentKey(
+      item.type,
+      item.title,
+      item.content,
+    )] = item.id;
+  }
+
+  DeduplicationIndex _buildInMemoryDedupIndex() {
+    final ids = <String>{};
+    final urlToId = <String, String>{};
+    final titleContentToId = <String, String>{};
+    for (final item in _items) {
+      ids.add(item.id);
+      if (item.url != null && item.url!.trim().isNotEmpty) {
+        urlToId.putIfAbsent(
+          DeduplicationIndex.urlKey(item.type, item.url!),
+          () => item.id,
+        );
+      }
+      titleContentToId.putIfAbsent(
+        DeduplicationIndex.titleContentKey(
+          item.type,
+          item.title,
+          item.content,
+        ),
+        () => item.id,
+      );
+    }
+    return DeduplicationIndex(
+      ids: ids,
+      urlToId: urlToId,
+      titleContentToId: titleContentToId,
+    );
   }
 
   List<MemoryItem> _createWelcomeItems() {
