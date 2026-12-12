@@ -26,8 +26,18 @@
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
+        </activity>
 
-            <!-- Share target: plain text and links -->
+        <!-- Headless silent share target: saves directly without launching Flutter UI -->
+        <activity
+            android:name=".ShareReceiverActivity"
+            android:exported="true"
+            android:theme="@style/ShareTranslucentTheme"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:label="Keep in Mind">
+            <!-- Share target: plain text and links (dedicated filter for YouTube, browsers, WhatsApp) -->
             <intent-filter android:label="Keep in Mind">
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
