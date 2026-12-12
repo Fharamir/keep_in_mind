@@ -1,6 +1,6 @@
 # Keep in Mind (KIM) 🧠📱
 
-[![Version](https://img.shields.io/badge/version-1.0.0%2B1-blue.svg)](pubspec.yaml)
+[![Version](https://img.shields.io/badge/version-1.1.0%2B3-blue.svg)](pubspec.yaml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Privacy: Zero Cloud](https://img.shields.io/badge/Privacy-100%25%20Local--First-brightgreen.svg)](PRIVACY_POLICY.md)
 [![Platform: Android](https://img.shields.io/badge/Platform-Android%20(minSdk%2021)-orange.svg)](android/)

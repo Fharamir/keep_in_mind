@@ -910,7 +910,7 @@ class _AppAndExportViewState extends State<AppAndExportView> {
             const Divider(height: 24),
             Center(
               child: Text(
-                'Keep in Mind · v1.0.0 · 100% Local-First',
+                'Keep in Mind · v1.1.0 · 100% Local-First',
                 style: TextStyle(
                   fontSize: 11,
                   color: scheme.onSurfaceVariant.withValues(alpha: 0.8),
